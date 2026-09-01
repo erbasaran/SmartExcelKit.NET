@@ -1,24 +1,42 @@
+using SmartExcelKit.Core;
 using SmartExcelKit.Exceptions;
 
 namespace SmartExcelKit.Providers.Xls;
 
 /// <summary>
-/// A high-performance, lightweight legacy Excel XLS (BIFF8) format provider.
-/// Resolves compound directory structures and maps binary records directly to Workbook sheets.
+/// A high-performance, ultra-low-allocation legacy Excel XLS (BIFF8/BIFF5) format provider.
+/// Resolves compound directory structures, parses Shared String Tables across CONTINUE records,
+/// and maps binary records directly to Workbook sheets without allocating intermediary record buffers.
 /// </summary>
 internal sealed class XlsFormatProvider : IWorkbookFormatProvider
 {
-    internal sealed class BiffRecord
+    private readonly struct BiffRecord
     {
         public ushort Code { get; }
-        public byte[] Data { get; }
+        public int DataOffset { get; }
+        public int DataLength { get; }
         public int FileOffset { get; }
 
-        public BiffRecord(ushort code, byte[] data, int fileOffset)
+        public BiffRecord(ushort code, int dataOffset, int dataLength, int fileOffset)
         {
             Code = code;
-            Data = data;
+            DataOffset = dataOffset;
+            DataLength = dataLength;
             FileOffset = fileOffset;
+        }
+    }
+
+    private readonly struct ByteChunk
+    {
+        public byte[] Buffer { get; }
+        public int Offset { get; }
+        public int Length { get; }
+
+        public ByteChunk(byte[] buffer, int offset, int length)
+        {
+            Buffer = buffer;
+            Offset = offset;
+            Length = length;
         }
     }
 
@@ -38,52 +56,90 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
                 fileBytes = ms.ToArray();
             }
 
-            var oleDoc = new Ole2Document(fileBytes);
             byte[] workbookBytes;
-
-            try
+            if (fileBytes.Length >= 8 &&
+                fileBytes[0] == 0xD0 && fileBytes[1] == 0xCF && fileBytes[2] == 0x11 && fileBytes[3] == 0xE0 &&
+                fileBytes[4] == 0xA1 && fileBytes[5] == 0xB1 && fileBytes[6] == 0x1A && fileBytes[7] == 0xE1)
             {
-                workbookBytes = oleDoc.GetStream("Workbook");
+                var oleDoc = new Ole2Document(fileBytes);
+                if (!oleDoc.TryGetStream("Workbook", out workbookBytes))
+                {
+                    if (!oleDoc.TryGetStream("Book", out workbookBytes))
+                    {
+                        throw new FileNotFoundException("Neither 'Workbook' nor 'Book' stream was found in the legacy XLS document.");
+                    }
+                }
             }
-            catch (FileNotFoundException)
+            else
             {
-                // Fallback for older formats
-                workbookBytes = oleDoc.GetStream("Book");
+                // Direct BIFF stream without OLE2 wrapper
+                workbookBytes = fileBytes;
             }
 
-            // 2. Parse raw records and concatenate CONTINUE records automatically
-            var records = ReadRecords(workbookBytes, out var offsetToRecordIndex);
+            // 2. Parse raw records (zero-copy references into workbookBytes)
+            var records = ReadRawRecords(workbookBytes);
 
             var boundsheets = new List<(string Name, int FileOffset)>();
             var sharedStrings = new List<string>();
 
             // 3. First Pass: Read BOUNDSHEETS and Shared String Table (SST)
-            foreach (var rec in records)
+            for (int i = 0; i < records.Count; i++)
             {
+                var rec = records[i];
                 if (rec.Code == 0x0085) // BOUNDSHEET
                 {
-                    uint streamPos = BitConverter.ToUInt32(rec.Data, 0);
-                    byte nameLen = rec.Data[6];
-                    byte options = rec.Data[7];
-                    bool isUnicode = (options & 0x01) != 0;
+                    if (rec.DataLength >= 6)
+                    {
+                        uint streamPos = BitConverter.ToUInt32(workbookBytes, rec.DataOffset);
+                        byte nameLen = workbookBytes[rec.DataOffset + 6];
 
-                    string name = isUnicode
-                        ? System.Text.Encoding.Unicode.GetString(rec.Data, 8, nameLen * 2)
-                        : System.Text.Encoding.ASCII.GetString(rec.Data, 8, nameLen);
+                        string name;
+                        if (rec.DataLength >= 8)
+                        {
+                            byte options = workbookBytes[rec.DataOffset + 7];
+                            bool isUnicode = (options & 0x01) != 0;
+                            int charBytes = isUnicode ? nameLen * 2 : nameLen;
+                            int available = Math.Min(charBytes, rec.DataLength - 8);
 
-                    boundsheets.Add((name, (int)streamPos));
+                            if (available > 0)
+                            {
+                                name = isUnicode
+                                    ? System.Text.Encoding.Unicode.GetString(workbookBytes, rec.DataOffset + 8, available - (available % 2))
+                                    : System.Text.Encoding.GetEncoding(28591).GetString(workbookBytes, rec.DataOffset + 8, available);
+                            }
+                            else
+                            {
+                                name = $"Sheet{boundsheets.Count + 1}";
+                            }
+                        }
+                        else if (rec.DataLength >= 7)
+                        {
+                            int available = Math.Min((int)nameLen, rec.DataLength - 7);
+                            name = available > 0
+                                ? System.Text.Encoding.ASCII.GetString(workbookBytes, rec.DataOffset + 7, available)
+                                : $"Sheet{boundsheets.Count + 1}";
+                        }
+                        else
+                        {
+                            name = $"Sheet{boundsheets.Count + 1}";
+                        }
+
+                        boundsheets.Add((name, (int)streamPos));
+                    }
                 }
                 else if (rec.Code == 0x00FC) // SST (Shared String Table)
                 {
-                    int uniqueStrings = BitConverter.ToInt32(rec.Data, 4);
-                    int sstOffset = 8;
-                    for (int sIdx = 0; sIdx < uniqueStrings; sIdx++)
+                    // Gather SST record + any consecutive CONTINUE records without copying
+                    var sstChunks = new List<ByteChunk>
                     {
-                        var (val, bytesRead) = ParseBiff8String(rec.Data, sstOffset);
-                        if (bytesRead == 0) break;
-                        sharedStrings.Add(val);
-                        sstOffset += bytesRead;
+                        new ByteChunk(workbookBytes, rec.DataOffset, rec.DataLength)
+                    };
+                    while (i + 1 < records.Count && records[i + 1].Code == 0x003C)
+                    {
+                        i++;
+                        sstChunks.Add(new ByteChunk(workbookBytes, records[i].DataOffset, records[i].DataLength));
                     }
+                    sharedStrings = ParseSst(sstChunks);
                 }
             }
 
@@ -93,126 +149,209 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
                 workbook.RemoveWorksheet(workbook.Worksheets[0].Name);
             }
 
-            // 4. Second Pass: Read cell values for each sheet
-            foreach (var (sheetName, fileOffset) in boundsheets)
+            // 4. Group records into substreams (BOF .. EOF)
+            var sheetBlocks = new List<(int BofOffset, ushort DocType, List<BiffRecord> Records)>();
+            List<BiffRecord>? currentBlock = null;
+            int currentBofOffset = 0;
+            ushort currentDocType = 0;
+
+            for (int i = 0; i < records.Count; i++)
             {
-                if (!offsetToRecordIndex.TryGetValue(fileOffset, out int recordIndex)) continue;
-
-                var sheet = workbook.AddWorksheet(sheetName);
-
-                // Collect worksheet records sequentially
-                var sheetRecords = new List<BiffRecord>();
-                int rIdx = recordIndex;
-
-                // Add first BOF
-                sheetRecords.Add(records[rIdx]);
-                rIdx++;
-
-                while (rIdx < records.Count)
+                var rec = records[i];
+                if (rec.Code == 0x0809 || rec.Code == 0x0009 || rec.Code == 0x0209 || rec.Code == 0x0409) // BOF
                 {
-                    var rec = records[rIdx];
-                    if (rec.Code == 0x000A) // EOF of worksheet
-                    {
-                        break;
-                    }
-                    sheetRecords.Add(rec);
-                    rIdx++;
+                    currentBlock = new List<BiffRecord> { rec };
+                    currentBofOffset = rec.FileOffset;
+                    currentDocType = rec.DataLength >= 4 ? BitConverter.ToUInt16(workbookBytes, rec.DataOffset + 2) : (ushort)0x0010;
                 }
-
-                // Process sheet records
-                for (rIdx = 0; rIdx < sheetRecords.Count; rIdx++)
+                else if (rec.Code == 0x000A) // EOF
                 {
-                    var rec = sheetRecords[rIdx];
-
-                    if (rec.Code == 0x0203) // NUMBER
+                    if (currentBlock != null)
                     {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
-                        double val = BitConverter.ToDouble(rec.Data, 6);
-                        sheet.Cell(row + 1, col + 1).Value = val;
+                        currentBlock.Add(rec);
+                        sheetBlocks.Add((currentBofOffset, currentDocType, currentBlock));
+                        currentBlock = null;
                     }
-                    else if (rec.Code == 0x027E) // RK
-                    {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
-                        int rkVal = BitConverter.ToInt32(rec.Data, 6);
-                        sheet.Cell(row + 1, col + 1).Value = DecodeRkValue(rkVal);
-                    }
-                    else if (rec.Code == 0x00BD) // MULRK
-                    {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort startCol = BitConverter.ToUInt16(rec.Data, 2);
-                        ushort endCol = BitConverter.ToUInt16(rec.Data, rec.Data.Length - 2);
+                }
+                else if (currentBlock != null)
+                {
+                    currentBlock.Add(rec);
+                }
+            }
 
-                        int numCells = endCol - startCol + 1;
-                        for (int c = 0; c < numCells; c++)
+            // Filter out Globals block (dt == 0x0005) if other blocks exist
+            var worksheetBlocks = sheetBlocks.Where(b => b.DocType != 0x0005).ToList();
+            if (worksheetBlocks.Count == 0)
+            {
+                worksheetBlocks = sheetBlocks;
+            }
+
+            for (int bIdx = 0; bIdx < worksheetBlocks.Count; bIdx++)
+            {
+                var block = worksheetBlocks[bIdx];
+
+                // Determine sheet name
+                string sheetName = string.Empty;
+                if (bIdx < boundsheets.Count)
+                {
+                    sheetName = boundsheets[bIdx].Name;
+                }
+                else
+                {
+                    // Try match by BOF file offset
+                    foreach (var bs in boundsheets)
+                    {
+                        if (bs.FileOffset == block.BofOffset)
                         {
-                            int rkVal = BitConverter.ToInt32(rec.Data, 6 + c * 6);
-                            sheet.Cell(row + 1, startCol + c + 1).Value = DecodeRkValue(rkVal);
+                            sheetName = bs.Name;
+                            break;
                         }
                     }
-                    else if (rec.Code == 0x00FD) // LABELSST
+                }
+
+                if (string.IsNullOrWhiteSpace(sheetName))
+                {
+                    sheetName = $"Sheet{bIdx + 1}";
+                }
+
+                ExcelWorksheet sheet;
+                var existing = workbook.Worksheets.FirstOrDefault(s => string.Equals(s.Name, sheetName, StringComparison.OrdinalIgnoreCase));
+                if (existing != null)
+                {
+                    sheet = existing;
+                }
+                else
+                {
+                    sheet = workbook.AddWorksheet(sheetName);
+                }
+
+                var sheetRecords = block.Records;
+
+                // Process sheet records
+                for (int rIdx = 0; rIdx < sheetRecords.Count; rIdx++)
+                {
+                    var rec = sheetRecords[rIdx];
+                    int recOffset = rec.DataOffset;
+                    int recLen = rec.DataLength;
+
+                    if (rec.Code == 0x0203 && recLen >= 14) // NUMBER
                     {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
-                        int sstIndex = BitConverter.ToInt32(rec.Data, 6);
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        double val = BitConverter.ToDouble(workbookBytes, recOffset + 6);
+                        sheet.Cell(row + 1, col + 1).Value = val;
+                    }
+                    else if (rec.Code == 0x027E && recLen >= 10) // RK
+                    {
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        int rkVal = BitConverter.ToInt32(workbookBytes, recOffset + 6);
+                        sheet.Cell(row + 1, col + 1).Value = DecodeRkValue(rkVal);
+                    }
+                    else if (rec.Code == 0x00BD && recLen >= 6) // MULRK
+                    {
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort startCol = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        ushort endCol = BitConverter.ToUInt16(workbookBytes, recOffset + recLen - 2);
+
+                        int rkCount = (recLen - 6) / 6;
+                        for (int c = 0; c < rkCount && (startCol + c) <= endCol; c++)
+                        {
+                            int rkOffset = recOffset + 4 + c * 6 + 2; // skip ixfe (2 bytes)
+                            if (rkOffset + 4 <= recOffset + recLen)
+                            {
+                                int rkVal = BitConverter.ToInt32(workbookBytes, rkOffset);
+                                sheet.Cell(row + 1, startCol + c + 1).Value = DecodeRkValue(rkVal);
+                            }
+                        }
+                    }
+                    else if (rec.Code == 0x00FD && recLen >= 10) // LABELSST
+                    {
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        int sstIndex = BitConverter.ToInt32(workbookBytes, recOffset + 6);
                         if (sstIndex >= 0 && sstIndex < sharedStrings.Count)
                         {
                             sheet.Cell(row + 1, col + 1).Value = sharedStrings[sstIndex];
                         }
                     }
-                    else if (rec.Code == 0x0204) // LABEL
+                    else if (rec.Code == 0x0204 && recLen >= 8) // LABEL
                     {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
-                        var (val, _) = ParseBiff8String(rec.Data, 6);
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        string val = ParseBiff8StringFromRecord(workbookBytes, recOffset + 6, recLen - 6);
                         sheet.Cell(row + 1, col + 1).Value = val;
                     }
-                    else if (rec.Code == 0x0205) // BOOLERR
+                    else if (rec.Code == 0x00D6 && recLen >= 8) // RSTRING
                     {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
-                        byte val = rec.Data[6];
-                        byte isError = rec.Data[7];
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        string val = ParseBiff8StringFromRecord(workbookBytes, recOffset + 6, recLen - 6);
+                        sheet.Cell(row + 1, col + 1).Value = val;
+                    }
+                    else if (rec.Code == 0x0205 && recLen >= 8) // BOOLERR
+                    {
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
+                        byte val = workbookBytes[recOffset + 6];
+                        byte isError = workbookBytes[recOffset + 7];
                         if (isError == 0)
                         {
                             sheet.Cell(row + 1, col + 1).Value = val != 0;
                         }
                     }
-                    else if (rec.Code == 0x0006) // FORMULA
+                    else if (rec.Code == 0x0006 && recLen >= 14) // FORMULA
                     {
-                        ushort row = BitConverter.ToUInt16(rec.Data, 0);
-                        ushort col = BitConverter.ToUInt16(rec.Data, 2);
+                        ushort row = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        ushort col = BitConverter.ToUInt16(workbookBytes, recOffset + 2);
 
-                        bool isNum = true;
-                        if (rec.Data[6] == 0x00 && rec.Data[12] == 0xFF && rec.Data[13] == 0xFF)
+                        bool isSpecial = (workbookBytes[recOffset + 12] == 0xFF && workbookBytes[recOffset + 13] == 0xFF);
+                        if (isSpecial)
                         {
-                            // Evaluated string value is stored in the next STRING record
-                            isNum = false;
-                            if (rIdx + 1 < sheetRecords.Count && sheetRecords[rIdx + 1].Code == 0x0207) // STRING record
+                            byte type = workbookBytes[recOffset + 6];
+                            if (type == 0x00) // String formula in following STRING record
                             {
-                                var strRec = sheetRecords[rIdx + 1];
-                                var (s, _) = ParseBiff8String(strRec.Data, 0);
-                                sheet.Cell(row + 1, col + 1).Value = s;
+                                if (rIdx + 1 < sheetRecords.Count && sheetRecords[rIdx + 1].Code == 0x0207)
+                                {
+                                    var strRec = sheetRecords[rIdx + 1];
+                                    string s = ParseBiff8StringFromRecord(workbookBytes, strRec.DataOffset, strRec.DataLength);
+                                    sheet.Cell(row + 1, col + 1).Value = s;
+                                }
+                            }
+                            else if (type == 0x01 && recLen >= 9) // Boolean
+                            {
+                                sheet.Cell(row + 1, col + 1).Value = workbookBytes[recOffset + 8] != 0;
                             }
                         }
-                        else if (rec.Data[6] == 0x01 && rec.Data[12] == 0xFF && rec.Data[13] == 0xFF)
+                        else
                         {
-                            isNum = false;
-                            sheet.Cell(row + 1, col + 1).Value = rec.Data[8] != 0;
-                        }
-                        else if (rec.Data[6] == 0x02 && rec.Data[12] == 0xFF && rec.Data[13] == 0xFF)
-                        {
-                            isNum = false; // Evaluated error code
-                        }
-
-                        if (isNum)
-                        {
-                            double dVal = BitConverter.ToDouble(rec.Data, 6);
+                            double dVal = BitConverter.ToDouble(workbookBytes, recOffset + 6);
                             sheet.Cell(row + 1, col + 1).Value = dVal;
                         }
                     }
+                    else if (rec.Code == 0x00E5 && recLen >= 2) // MERGEDCELLS
+                    {
+                        ushort mergeCount = BitConverter.ToUInt16(workbookBytes, recOffset);
+                        for (int m = 0; m < mergeCount; m++)
+                        {
+                            int mOffset = recOffset + 2 + m * 8;
+                            if (mOffset + 8 <= recOffset + recLen)
+                            {
+                                ushort rwFirst = BitConverter.ToUInt16(workbookBytes, mOffset);
+                                ushort rwLast = BitConverter.ToUInt16(workbookBytes, mOffset + 2);
+                                ushort colFirst = BitConverter.ToUInt16(workbookBytes, mOffset + 4);
+                                ushort colLast = BitConverter.ToUInt16(workbookBytes, mOffset + 6);
+                                sheet.MergeCells(new ExcelRangeAddress(rwFirst + 1, colFirst + 1, rwLast + 1, colLast + 1));
+                            }
+                        }
+                    }
                 }
+            }
+
+            // Ensure at least one sheet exists
+            if (workbook.Worksheets.Count == 0)
+            {
+                workbook.AddWorksheet("Sheet1");
             }
         }
         catch (Exception ex) when (ex is not SmartExcelException)
@@ -240,10 +379,9 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
         throw new NotSupportedException("Writing legacy XLS binary format is not supported. Please export workbooks to XLSX instead.");
     }
 
-    private static List<BiffRecord> ReadRecords(byte[] workbookData, out Dictionary<int, int> offsetToRecordIndex)
+    private static List<BiffRecord> ReadRawRecords(byte[] workbookData)
     {
-        var records = new List<BiffRecord>();
-        offsetToRecordIndex = new Dictionary<int, int>();
+        var records = new List<BiffRecord>(Math.Max(64, workbookData.Length / 32));
         int offset = 0;
 
         while (offset + 4 <= workbookData.Length)
@@ -253,34 +391,203 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
             ushort len = BitConverter.ToUInt16(workbookData, offset + 2);
             offset += 4;
 
-            byte[] data = new byte[len];
-            if (offset + len <= workbookData.Length)
-            {
-                Array.Copy(workbookData, offset, data, 0, len);
-            }
+            int readLen = Math.Min((int)len, Math.Max(0, workbookData.Length - offset));
+            records.Add(new BiffRecord(code, offset, readLen, currentOffset));
             offset += len;
-
-            if (code == 0x003C && records.Count > 0) // CONTINUE record
-            {
-                var prev = records[records.Count - 1];
-                byte[] merged = new byte[prev.Data.Length + data.Length];
-                Array.Copy(prev.Data, 0, merged, 0, prev.Data.Length);
-                Array.Copy(data, 0, merged, prev.Data.Length, data.Length);
-
-                records[records.Count - 1] = new BiffRecord(prev.Code, merged, prev.FileOffset);
-            }
-            else
-            {
-                offsetToRecordIndex[currentOffset] = records.Count;
-                records.Add(new BiffRecord(code, data, currentOffset));
-            }
         }
         return records;
     }
 
-    private static (string Value, int BytesRead) ParseBiff8String(byte[] data, int startOffset)
+    private static List<string> ParseSst(List<ByteChunk> chunks)
     {
-        if (startOffset + 3 > data.Length) return (string.Empty, 0);
+        if (chunks.Count == 0 || chunks[0].Length < 8) return new List<string>();
+
+        var reader = new BiffSstReader(chunks);
+        int totalStrings = reader.ReadInt32();
+        int uniqueStrings = Math.Max(0, Math.Min(reader.ReadInt32(), 5_000_000));
+
+        var strings = new List<string>(Math.Min(uniqueStrings, 100_000));
+
+        for (int i = 0; i < uniqueStrings && !reader.IsEndOfStream; i++)
+        {
+            string s = reader.ReadString();
+            strings.Add(s);
+        }
+        return strings;
+    }
+
+    private sealed class BiffSstReader
+    {
+        private readonly List<ByteChunk> _chunks;
+        private int _chunkIdx;
+        private int _offset;
+
+        public BiffSstReader(List<ByteChunk> chunks)
+        {
+            _chunks = chunks;
+            _chunkIdx = 0;
+            _offset = 0;
+        }
+
+        public bool IsEndOfStream
+        {
+            get
+            {
+                AdvanceToData();
+                return _chunkIdx >= _chunks.Count;
+            }
+        }
+
+        private void AdvanceToData()
+        {
+            while (_chunkIdx < _chunks.Count && _offset >= _chunks[_chunkIdx].Length)
+            {
+                _chunkIdx++;
+                _offset = 0;
+            }
+        }
+
+        public byte ReadRawByte()
+        {
+            AdvanceToData();
+            if (_chunkIdx >= _chunks.Count) return 0;
+            var chunk = _chunks[_chunkIdx];
+            return chunk.Buffer[chunk.Offset + _offset++];
+        }
+
+        public ushort ReadUInt16()
+        {
+            byte b0 = ReadRawByte();
+            byte b1 = ReadRawByte();
+            return (ushort)(b0 | (b1 << 8));
+        }
+
+        public int ReadInt32()
+        {
+            byte b0 = ReadRawByte();
+            byte b1 = ReadRawByte();
+            byte b2 = ReadRawByte();
+            byte b3 = ReadRawByte();
+            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+
+        public void SkipBytes(int count)
+        {
+            while (count > 0)
+            {
+                AdvanceToData();
+                if (_chunkIdx >= _chunks.Count) break;
+                int available = _chunks[_chunkIdx].Length - _offset;
+                int toSkip = Math.Min(count, available);
+                _offset += toSkip;
+                count -= toSkip;
+            }
+        }
+
+        public string ReadString()
+        {
+            if (IsEndOfStream) return string.Empty;
+
+            ushort charCount = ReadUInt16();
+            if (IsEndOfStream) return string.Empty;
+
+            byte options = ReadRawByte();
+            bool isUnicode = (options & 0x01) != 0;
+            bool hasExt = (options & 0x04) != 0;
+            bool hasRichText = (options & 0x08) != 0;
+
+            int runCount = 0;
+            if (hasRichText)
+            {
+                runCount = ReadUInt16();
+            }
+
+            int phoneticSize = 0;
+            if (hasExt)
+            {
+                phoneticSize = ReadInt32();
+            }
+
+            var sb = new System.Text.StringBuilder(charCount);
+            int charsRead = 0;
+
+            while (charsRead < charCount)
+            {
+                // Check if current chunk has been exhausted
+                if (_chunkIdx < _chunks.Count && _offset >= _chunks[_chunkIdx].Length)
+                {
+                    _chunkIdx++;
+                    _offset = 0;
+                    if (_chunkIdx >= _chunks.Count) break;
+
+                    // When continuing across record boundary mid-string, first byte is compression flag
+                    var currentChunk = _chunks[_chunkIdx];
+                    byte continuationFlag = currentChunk.Buffer[currentChunk.Offset + _offset++];
+                    isUnicode = (continuationFlag & 0x01) != 0;
+                }
+
+                if (_chunkIdx >= _chunks.Count || _offset >= _chunks[_chunkIdx].Length)
+                    break;
+
+                var chunk = _chunks[_chunkIdx];
+                if (!isUnicode)
+                {
+                    byte b = chunk.Buffer[chunk.Offset + _offset++];
+                    sb.Append((char)b);
+                    charsRead++;
+                }
+                else
+                {
+                    if (_offset + 1 < chunk.Length)
+                    {
+                        byte b0 = chunk.Buffer[chunk.Offset + _offset++];
+                        byte b1 = chunk.Buffer[chunk.Offset + _offset++];
+                        sb.Append((char)(b0 | (b1 << 8)));
+                        charsRead++;
+                    }
+                    else
+                    {
+                        // 16-bit char split across chunk boundary
+                        byte b0 = chunk.Buffer[chunk.Offset + _offset++];
+                        if (_chunkIdx + 1 < _chunks.Count)
+                        {
+                            _chunkIdx++;
+                            _offset = 0;
+                            var nextChunk = _chunks[_chunkIdx];
+                            byte b1 = nextChunk.Buffer[nextChunk.Offset + _offset++];
+                            sb.Append((char)(b0 | (b1 << 8)));
+                            charsRead++;
+                        }
+                        else
+                        {
+                            sb.Append((char)b0);
+                            charsRead++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Skip formatting runs
+            if (runCount > 0)
+            {
+                SkipBytes(runCount * 4);
+            }
+
+            // Skip phonetic data
+            if (phoneticSize > 0)
+            {
+                SkipBytes(phoneticSize);
+            }
+
+            return sb.ToString();
+        }
+    }
+
+    private static string ParseBiff8StringFromRecord(byte[] data, int startOffset, int length)
+    {
+        if (data == null || startOffset < 0 || length < 3 || startOffset + length > data.Length)
+            return string.Empty;
 
         ushort charCount = BitConverter.ToUInt16(data, startOffset);
         byte options = data[startOffset + 2];
@@ -290,42 +597,33 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
         bool hasRichText = (options & 0x08) != 0;
         bool hasPhonetic = (options & 0x04) != 0;
 
-        int runsCount = 0;
         if (hasRichText)
         {
-            if (offset + 2 > data.Length) return (string.Empty, 0);
-            runsCount = BitConverter.ToUInt16(data, offset);
+            if (offset + 2 > startOffset + length) return string.Empty;
             offset += 2;
         }
 
-        int phoneticSize = 0;
         if (hasPhonetic)
         {
-            if (offset + 4 > data.Length) return (string.Empty, 0);
-            phoneticSize = BitConverter.ToInt32(data, offset);
+            if (offset + 4 > startOffset + length) return string.Empty;
             offset += 4;
         }
 
-        string val;
-        int stringBytes = isUnicode ? charCount * 2 : charCount;
-        if (offset + stringBytes > data.Length) stringBytes = data.Length - offset;
+        int byteCount = isUnicode ? charCount * 2 : charCount;
+        int maxAvailable = (startOffset + length) - offset;
+        if (maxAvailable <= 0) return string.Empty;
+        if (byteCount > maxAvailable)
+            byteCount = maxAvailable;
 
-        if (stringBytes > 0)
+        if (isUnicode)
         {
-            val = isUnicode
-                ? System.Text.Encoding.Unicode.GetString(data, offset, stringBytes)
-                : System.Text.Encoding.ASCII.GetString(data, offset, stringBytes);
-            offset += stringBytes;
+            int safeLen = byteCount - (byteCount % 2);
+            return safeLen > 0 ? System.Text.Encoding.Unicode.GetString(data, offset, safeLen) : string.Empty;
         }
         else
         {
-            val = string.Empty;
+            return System.Text.Encoding.GetEncoding(28591).GetString(data, offset, byteCount);
         }
-
-        offset += runsCount * 4;
-        offset += phoneticSize;
-
-        return (val, offset - startOffset);
     }
 
     private static double DecodeRkValue(int rk)
@@ -337,12 +635,11 @@ internal sealed class XlsFormatProvider : IWorkbookFormatProvider
         }
         else // Double
         {
-            // High 30 bits of double (low 32 bits are zero)
             long doubleBits = ((long)rk & 0xFFFFFFFC) << 32;
-            val = BitConverter.ToDouble(BitConverter.GetBytes(doubleBits), 0);
+            val = BitConverter.Int64BitsToDouble(doubleBits);
         }
 
-        if ((rk & 0x01) == 0) // Scaled by 100
+        if ((rk & 0x01) != 0) // Scaled by 100
         {
             val /= 100.0;
         }

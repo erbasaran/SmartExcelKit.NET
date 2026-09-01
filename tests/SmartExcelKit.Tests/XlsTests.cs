@@ -86,9 +86,182 @@ public class XlsTests
         sheet.Cell("B1").Value.Should().Be("Alice");
     }
 
+    /// <summary>Tests reading SST shared strings split across CONTINUE records.</summary>
+    [Fact]
+    public void XlsProvider_ShouldReadSstAcrossMultipleContinueRecords()
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+
+        // 1. Workbook BOF
+        bw.Write((ushort)0x0809);
+        bw.Write((ushort)8);
+        bw.Write(new byte[] { 0x00, 0x06, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00 }); // Globals
+
+        // 2. BOUNDSHEET
+        bw.Write((ushort)0x0085);
+        bw.Write((ushort)14);
+        bw.Write((uint)0);
+        bw.Write((byte)0x00);
+        bw.Write((byte)0x00);
+        bw.Write((byte)6);
+        bw.Write((byte)0x00);
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("Report"));
+
+        // 3. SST (0x00FC) with first string "Part1" and partial second string "Split"
+        bw.Write((ushort)0x00FC);
+        // Header: cstTotal=2, cstUnique=2 (8 bytes), string 1 "Part1" (2+1+5=8 bytes), string 2 header "SplitAcross" (2+1+5 bytes = 8 bytes)
+        bw.Write((ushort)24);
+        bw.Write((uint)2);   // total strings
+        bw.Write((uint)2);   // unique strings
+        // String 1: "Part1"
+        bw.Write((ushort)5);
+        bw.Write((byte)0x00);
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("Part1"));
+        // String 2: 11 chars, only first 5 in SST: "Split"
+        bw.Write((ushort)11);
+        bw.Write((byte)0x00); // 8-bit
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("Split"));
+
+        // 4. CONTINUE (0x003C) continuing string 2 with "Across"
+        bw.Write((ushort)0x003C);
+        bw.Write((ushort)7);
+        bw.Write((byte)0x00); // continuation flag (8-bit ASCII)
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("Across"));
+
+        // 5. EOF
+        bw.Write((ushort)0x000A);
+        bw.Write((ushort)0);
+
+        // 6. Worksheet BOF
+        bw.Write((ushort)0x0809);
+        bw.Write((ushort)8);
+        bw.Write(new byte[] { 0x00, 0x06, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
+
+        // 7. LABELSST for cell A1 ("Part1") and A2 ("SplitAcross")
+        bw.Write((ushort)0x00FD);
+        bw.Write((ushort)10);
+        bw.Write((ushort)0); // row 0
+        bw.Write((ushort)0); // col 0
+        bw.Write((ushort)0); // XF
+        bw.Write((uint)0);   // index 0
+
+        bw.Write((ushort)0x00FD);
+        bw.Write((ushort)10);
+        bw.Write((ushort)1); // row 1
+        bw.Write((ushort)0); // col 0
+        bw.Write((ushort)0); // XF
+        bw.Write((uint)1);   // index 1
+
+        // 8. MULRK record
+        bw.Write((ushort)0x00BD);
+        bw.Write((ushort)(4 + 2 * 6 + 2)); // row, colFirst, 2 cells, colLast = 18 bytes
+        bw.Write((ushort)2); // row 2
+        bw.Write((ushort)0); // colFirst 0
+        // cell 0: ixfe=0, rk=400 (int 100 scaled)
+        bw.Write((ushort)0);
+        bw.Write((int)402); // int 100 with bit 1 set (100 << 2 = 400 | 2 = 402)
+        // cell 1: ixfe=0, rk=802 (int 200)
+        bw.Write((ushort)0);
+        bw.Write((int)802);
+        bw.Write((ushort)1); // colLast 1
+
+        // 9. EOF
+        bw.Write((ushort)0x000A);
+        bw.Write((ushort)0);
+
+        byte[] workbookStream = ms.ToArray();
+        byte[] xlsBytes = CreateMockXls(workbookStream);
+
+        // Act: Open via byte array
+        using var wb = ExcelWorkbook.Open(xlsBytes);
+
+        // Assert
+        wb.Worksheets.Count.Should().Be(1);
+        var sheet = wb.Worksheets[0];
+        sheet.Name.Should().Be("Report");
+        sheet.Cell("A1").Value.Should().Be("Part1");
+        sheet.Cell("A2").Value.Should().Be("SplitAcross");
+        sheet.Cell("A3").Value.Should().Be(100.0);
+        sheet.Cell("B3").Value.Should().Be(200.0);
+    }
+
+    /// <summary>Tests that corrupted or truncated records do not throw ArgumentOutOfRangeException.</summary>
+    [Fact]
+    public void XlsProvider_ShouldNotThrowOnCorruptedOrTruncatedRecords()
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+
+        // BOF
+        bw.Write((ushort)0x0809);
+        bw.Write((ushort)8);
+        bw.Write(new byte[] { 0x00, 0x06, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
+
+        // Truncated NUMBER record (len says 14, but only 2 bytes provided)
+        bw.Write((ushort)0x0203);
+        bw.Write((ushort)2);
+        bw.Write((ushort)0);
+
+        // Truncated MULRK record
+        bw.Write((ushort)0x00BD);
+        bw.Write((ushort)3);
+        bw.Write(new byte[] { 0x01, 0x02, 0x03 });
+
+        // Truncated LABELSST
+        bw.Write((ushort)0x00FD);
+        bw.Write((ushort)2);
+        bw.Write((ushort)0);
+
+        // EOF
+        bw.Write((ushort)0x000A);
+        bw.Write((ushort)0);
+
+        byte[] workbookStream = ms.ToArray();
+        byte[] xlsBytes = CreateMockXls(workbookStream);
+
+        // Act & Assert: Should not throw any exception
+        var act = () => { using var wb = ExcelWorkbook.Open(xlsBytes); };
+        act.Should().NotThrow();
+    }
+
+    /// <summary>Tests reading MERGEDCELLS (0x00E5) record.</summary>
+    [Fact]
+    public void XlsProvider_ShouldReadMergedCells()
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+
+        // BOF
+        bw.Write((ushort)0x0809);
+        bw.Write((ushort)8);
+        bw.Write(new byte[] { 0x00, 0x06, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
+
+        // MERGEDCELLS: 1 range: Row 0..1, Col 0..2 (A1:C2)
+        bw.Write((ushort)0x00E5);
+        bw.Write((ushort)10);
+        bw.Write((ushort)1); // 1 range
+        bw.Write((ushort)0); // rwFirst 0
+        bw.Write((ushort)1); // rwLast 1
+        bw.Write((ushort)0); // colFirst 0
+        bw.Write((ushort)2); // colLast 2
+
+        // EOF
+        bw.Write((ushort)0x000A);
+        bw.Write((ushort)0);
+
+        byte[] workbookStream = ms.ToArray();
+        byte[] xlsBytes = CreateMockXls(workbookStream);
+
+        using var wb = ExcelWorkbook.Open(xlsBytes);
+        wb.Worksheets[0].MergedRanges.Count.Should().Be(1);
+        wb.Worksheets[0].MergedRanges[0].Address.Should().Be("A1:C2");
+    }
+
     private static byte[] CreateMockXls(byte[] workbookStream)
     {
-        byte[] file = new byte[512 * 4]; // Header, Dir, FAT, Workbook
+        int sectorCount = 4 + (workbookStream.Length + 511) / 512;
+        byte[] file = new byte[512 * sectorCount]; // Header, Dir, FAT, Workbook sectors
         // Magic
         byte[] magic = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
         Array.Copy(magic, 0, file, 0, 8);
@@ -136,14 +309,19 @@ public class XlsTests
 
         // Sector 1: FAT
         int fatOffset = 512 * 2;
-        BitConverter.GetBytes(-2).CopyTo(file, fatOffset + 0 * 4);
-        BitConverter.GetBytes(-3).CopyTo(file, fatOffset + 1 * 4);
-        BitConverter.GetBytes(-2).CopyTo(file, fatOffset + 2 * 4); // End of Workbook
-        BitConverter.GetBytes(-2).CopyTo(file, fatOffset + 3 * 4);
+        BitConverter.GetBytes(-2).CopyTo(file, fatOffset + 0 * 4); // Sector 0: Dir
+        BitConverter.GetBytes(-3).CopyTo(file, fatOffset + 1 * 4); // Sector 1: FAT
 
-        // Sector 2: Workbook stream
+        int streamSectors = (workbookStream.Length + 511) / 512;
+        for (int s = 0; s < streamSectors; s++)
+        {
+            int nextSec = (s == streamSectors - 1) ? -2 : (2 + s + 1);
+            BitConverter.GetBytes(nextSec).CopyTo(file, fatOffset + (2 + s) * 4);
+        }
+
+        // Sector 2+: Workbook stream
         int streamOffset = 512 * 3;
-        Array.Copy(workbookStream, 0, file, streamOffset, Math.Min(workbookStream.Length, 512));
+        Array.Copy(workbookStream, 0, file, streamOffset, workbookStream.Length);
 
         return file;
     }
