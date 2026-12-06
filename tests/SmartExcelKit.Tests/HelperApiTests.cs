@@ -1,5 +1,5 @@
 using System.Data;
-using FluentAssertions;
+using AwesomeAssertions;
 using Xunit;
 
 namespace SmartExcelKit.Tests;

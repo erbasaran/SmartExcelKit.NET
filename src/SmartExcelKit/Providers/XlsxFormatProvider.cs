@@ -783,7 +783,7 @@ public sealed class XlsxFormatProvider : IWorkbookFormatProvider
                             new XElement(nsSpreadsheet + "cfvo", new XAttribute("type", "max")),
                             new XElement(nsSpreadsheet + "color", new XAttribute("rgb", FormatArgbHex(rule.Color1 ?? "FF0000"))),
                             new XElement(nsSpreadsheet + "color", new XAttribute("rgb", FormatArgbHex(rule.Color2 ?? "FFFF00"))),
-                            new XElement(nsSpreadsheet + "color", new XAttribute("rgb", FormatArgbHex(rule.Color3)))
+                            new XElement(nsSpreadsheet + "color", new XAttribute("rgb", FormatArgbHex(rule.Color3!)))
                         );
                         cfRuleEl.Add(colorScaleEl);
                     }

@@ -16,6 +16,8 @@ namespace SmartExcelKit.Sample;
 /// </summary>
 public static class Program
 {
+    private static readonly string[] ValidationOptions = ["Option A", "Option B", "Option C"];
+
     /// <summary>
     /// Entry point of the sample application.
     /// </summary>
@@ -153,7 +155,7 @@ public static class Program
         s5.Cell("A1").Value = "Dropdown List"; s5.Cell("B1").Value = "Integer (1-100)"; s5.Cell("C1").Value = "Date (>= Today)"; s5.Cell("D1").Value = "Text Len (<=10)"; s5.Cell("E1").Value = "Custom Formula";
         s5.Range("A1:E1").Style = GetHeaderStyle();
 
-        s5.DataValidations.AddListValidation("A2:A10", new string[] { "Option A", "Option B", "Option C" });
+        s5.DataValidations.AddListValidation("A2:A10", ValidationOptions);
         s5.DataValidations.AddWholeNumberValidation("B2:B10", ValidationOperator.Between, min: 1, max: 100);
         s5.DataValidations.AddDateValidation("C2:C10", ValidationOperator.GreaterThanOrEqual, minDate: DateTime.Today);
         s5.DataValidations.AddTextLengthValidation("D2:D10", ValidationOperator.LessThanOrEqual, minLength: 1, maxLength: 10);

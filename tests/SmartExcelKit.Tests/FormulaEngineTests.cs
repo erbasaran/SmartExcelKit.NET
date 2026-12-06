@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using SmartExcelKit.Core;
 using SmartExcelKit.Exceptions;
 using SmartExcelKit.Formula;

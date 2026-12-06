@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using SmartExcelKit.Formatting;
 using SmartExcelKit.Styles;
 using SmartExcelKit.Validation;
@@ -8,6 +8,8 @@ namespace SmartExcelKit.Tests;
 
 public class FormattingAndValidationTests
 {
+    private static readonly string[] ValidationOptions = ["Option 1", "Option 2", "Option 3"];
+
     [Fact]
     public void ConditionalFormatting_AddRules_StoresCorrectly()
     {
@@ -28,7 +30,7 @@ public class FormattingAndValidationTests
         using var workbook = new ExcelWorkbook();
         var ws = workbook.AddWorksheet("ValidationSheet");
 
-        var val1 = ws.DataValidations.AddListValidation("A1:A10", new[] { "Option 1", "Option 2", "Option 3" });
+        var val1 = ws.DataValidations.AddListValidation("A1:A10", ValidationOptions);
         var val2 = ws.DataValidations.AddWholeNumberValidation("B1:B10", ValidationOperator.Between, 1, 100);
 
         ws.DataValidations.Count.Should().Be(2);

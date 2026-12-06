@@ -1,11 +1,13 @@
 using System.Data;
-using FluentAssertions;
+using AwesomeAssertions;
 using Xunit;
 
 namespace SmartExcelKit.Tests;
 
 public class WorkbookExportTests
 {
+    private static readonly string[] ExpectedProductNames = ["Laptop", "Mouse"];
+
     public class SampleProduct
     {
         public string Name { get; set; } = string.Empty;
@@ -47,7 +49,7 @@ public class WorkbookExportTests
         // 4. ToObjects across workbook
         var products = workbook.ToObjects<SampleProduct>().ToList();
         products.Count.Should().Be(2);
-        products.Select(p => p.Name).Should().Contain(new[] { "Laptop", "Mouse" });
+        products.Select(p => p.Name).Should().Contain(ExpectedProductNames);
 
         // 5. ToDictionaryList across workbook
         var dictList = workbook.ToDictionaryList();
